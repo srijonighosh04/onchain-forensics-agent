@@ -1,8 +1,7 @@
 import enum
 import uuid
 from typing import Any
-from sqlalchemy import Integer, String, Text, ForeignKey, Enum as SQLEnum, UUID, CheckConstraint
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Integer, String, Text, ForeignKey, Enum as SQLEnum, UUID, CheckConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -31,8 +30,8 @@ class FlaggedPattern(Base):
         nullable=False
     )
     
-    # Store array of involved address strings in a JSONB format
-    involved_addresses: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    # Store array of involved address strings in a JSON format
+    involved_addresses: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     
     severity: Mapped[int] = mapped_column(Integer, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)

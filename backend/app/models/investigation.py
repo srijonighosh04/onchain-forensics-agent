@@ -2,8 +2,7 @@ import enum
 import uuid
 from datetime import datetime
 from typing import Optional, Any
-from sqlalchemy import String, DateTime, Float, Enum as SQLEnum, UUID, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import String, DateTime, Float, Enum as SQLEnum, UUID, JSON, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -39,5 +38,5 @@ class Investigation(Base):
     
     risk_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     
-    # Store report structured details as JSONB
-    report_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    # Store report structured details as JSON
+    report_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
