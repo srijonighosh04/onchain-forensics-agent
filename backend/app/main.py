@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.logging_config import configure_logging
-from app.api import health, wallets
+from app.api import health, wallets, investigations
 
 # Initialize structured logging
 configure_logging(settings.ENVIRONMENT)
@@ -43,6 +43,7 @@ app.add_middleware(
 # Include Routers
 app.include_router(health.router, tags=["Health"])
 app.include_router(wallets.router)
+app.include_router(investigations.router)
 
 @app.get("/")
 async def root():
