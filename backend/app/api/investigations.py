@@ -5,7 +5,17 @@ from typing import Optional, Any
 import structlog
 
 from app.core.db import get_db
+from app.models.investigation import Investigation, InvestigationStatus
+from app.models.flagged_pattern import FlaggedPattern
 from app.services.graph_builder import build_wallet_graph, graph_summary, graph_to_json
+from app.services.detectors import (
+    detect_structuring,
+    detect_peel_chain,
+    detect_fan_out_in,
+    detect_mixer_contact,
+    detect_high_velocity,
+    combine_and_score
+)
 
 logger = structlog.get_logger()
 router = APIRouter(prefix="/api/investigations", tags=["Investigations"])
@@ -27,6 +37,15 @@ class GraphEdgeSchema(BaseModel):
 class GraphResponseSchema(BaseModel):
     nodes: list[GraphNodeSchema]
     edges: list[GraphEdgeSchema]
+
+class InvestigationRequestSchema(BaseModel):
+    address: str
+    depth: Optional[int] = 2
+    max_nodes: Optional[int] = 200
+
+class InvestigationCreateResponseSchema(BaseModel):
+    investigation_id: str
+
 
 @router.get("/{address}/graph", response_model=GraphResponseSchema)
 def get_wallet_graph(
@@ -72,4 +91,109 @@ def get_wallet_graph(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to generate transaction graph: {str(e)}"
+        )
+
+
+@router.post("", response_model=InvestigationCreateResponseSchema, status_code=status.HTTP_201_CREATED)
+def create_investigation(
+    payload: InvestigationRequestSchema,
+    db: Session = Depends(get_db)
+):
+    """Creates a new autonomous forensic investigation.
+    
+    1. Crawls Etherscan to build the transaction network graph.
+    2. Runs 5 transaction pattern detectors (structuring, peel chain, fan-out/in, mixer contact, velocity).
+    3. Calculates ranked aggregate risk scores for all wallets.
+    4. Saves the investigation and flagged pattern events into Postgres.
+    """
+    address = payload.address
+    depth = payload.depth or 2
+    max_nodes = payload.max_nodes or 200
+
+    # EVM address format check
+    if not address.startswith("0x") or len(address) != 42:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid EVM address format. Must start with '0x' and be 42 characters long."
+        )
+
+    address_lower = address.lower().strip()
+    logger.info("Initializing forensic investigation", seed_address=address_lower, depth=depth, max_nodes=max_nodes)
+
+    try:
+        # 1. Build graph
+        graph = build_wallet_graph(
+            db=db,
+            seed_address=address_lower,
+            depth=depth,
+            max_nodes=max_nodes
+        )
+
+        all_nodes = list(graph.nodes)
+
+        # 2. Execute all 5 detectors
+        p_structuring = detect_structuring(graph)
+        p_peel_chain = detect_peel_chain(graph)
+        p_fan_out_in = detect_fan_out_in(graph)
+        p_mixer_contact = detect_mixer_contact(graph)
+        p_velocity = detect_high_velocity(graph)
+
+        combined_patterns = p_structuring + p_peel_chain + p_fan_out_in + p_mixer_contact + p_velocity
+
+        # 3. Aggregate risk scoring
+        results = combine_and_score(combined_patterns, all_nodes)
+
+        # Find the aggregate risk score for the seed address
+        seed_risk_score = 0
+        for item in results["wallets"]:
+            if item["address"] == address_lower:
+                seed_risk_score = item["risk_score"]
+                break
+
+        # 4. Save to Database
+        # Convert Pydantic-compatible report details into a native dictionary
+        report_data = {
+            "wallets": results["wallets"],
+            "flagged_patterns_count": len(results["flagged_patterns"])
+        }
+
+        # Create investigation record
+        investigation = Investigation(
+            seed_address=address_lower,
+            status=InvestigationStatus.COMPLETE,
+            risk_score=seed_risk_score,
+            report_json=report_data
+        )
+        db.add(investigation)
+        db.flush()  # Retrieve generated UUID
+
+        # Insert flagged patterns linked to this investigation
+        for p in results["flagged_patterns"]:
+            flagged_pat = FlaggedPattern(
+                investigation_id=investigation.id,
+                pattern_type=p["pattern_type"],
+                involved_addresses=p["involved_addresses"],
+                severity=p["severity"],
+                description=p["description"]
+            )
+            db.add(flagged_pat)
+
+        db.commit()
+
+        logger.info(
+            "Forensic investigation successfully completed and saved",
+            investigation_id=str(investigation.id),
+            seed_address=address_lower,
+            seed_risk_score=seed_risk_score,
+            flagged_patterns_count=len(results["flagged_patterns"])
+        )
+
+        return InvestigationCreateResponseSchema(investigation_id=str(investigation.id))
+
+    except Exception as e:
+        db.rollback()
+        logger.error("Forensic investigation failed", seed_address=address_lower, error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to execute forensic investigation: {str(e)}"
         )
