@@ -1,5 +1,5 @@
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from typing import Optional, Any
@@ -97,18 +97,155 @@ def get_wallet_graph(
         )
 
 
+def run_async_investigation(investigation_id: uuid.UUID, address: str, depth: int, max_nodes: int):
+    """Background worker to construct transaction network, analyze risk patterns, and compile report."""
+    from app.core.db import SessionLocal
+    db = SessionLocal()
+
+    investigation = db.query(Investigation).filter(Investigation.id == investigation_id).first()
+    if not investigation:
+        logger.error("Background task error: Investigation not found in DB", investigation_id=str(investigation_id))
+        db.close()
+        return
+
+    investigation.status = InvestigationStatus.RUNNING
+    db.commit()
+
+    try:
+        from app.services.etherscan_client import EtherscanClient, EtherscanRateLimitError, EtherscanInvalidAddressError, EtherscanAPIError
+        
+        # 1. Sync seed address directly first to catch specific API errors
+        client = EtherscanClient(db)
+        client.sync_wallet(address)
+
+        # 2. Build graph using BFS
+        graph = build_wallet_graph(
+            db=db,
+            seed_address=address,
+            depth=depth,
+            max_nodes=max_nodes
+        )
+
+        # 3. Check for empty transaction history
+        if graph.number_of_edges() == 0:
+            raise ValueError("No transaction history found for this address.")
+
+        all_nodes = list(graph.nodes)
+
+        # 4. Execute all 5 detectors
+        p_structuring = detect_structuring(graph)
+        p_peel_chain = detect_peel_chain(graph)
+        p_fan_out_in = detect_fan_out_in(graph)
+        p_mixer_contact = detect_mixer_contact(graph)
+        p_velocity = detect_high_velocity(graph)
+
+        combined_patterns = p_structuring + p_peel_chain + p_fan_out_in + p_mixer_contact + p_velocity
+
+        # 5. Aggregate risk scoring
+        results = combine_and_score(combined_patterns, all_nodes)
+
+        # Find the aggregate risk score for the seed address
+        seed_risk_score = 0
+        for item in results["wallets"]:
+            if item["address"] == address:
+                seed_risk_score = item["risk_score"]
+                break
+
+        # Save wallet scores and flagged patterns count to report_json
+        report_data = {
+            "wallets": results["wallets"],
+            "flagged_patterns_count": len(results["flagged_patterns"])
+        }
+
+        investigation.risk_score = seed_risk_score
+        investigation.report_json = report_data
+
+        # Insert flagged patterns linked to this investigation
+        for p in results["flagged_patterns"]:
+            flagged_pat = FlaggedPattern(
+                investigation_id=investigation.id,
+                pattern_type=p["pattern_type"],
+                involved_addresses=p["involved_addresses"],
+                severity=p["severity"],
+                description=p["description"]
+            )
+            db.add(flagged_pat)
+
+        db.commit()
+
+        # 6. Generate AI Forensic Compliance Report using agent
+        agent = InvestigationAgent(db, investigation_id)
+        agent.generate_report()
+
+        logger.info(
+            "Forensic background investigation pipeline completed successfully",
+            investigation_id=str(investigation_id),
+            seed_address=address,
+            risk_score=seed_risk_score,
+            patterns=len(results["flagged_patterns"])
+        )
+
+    except EtherscanRateLimitError as e:
+        db.rollback()
+        logger.error("Background investigation failed (Rate Limit)", seed_address=address, error=str(e))
+        investigation.status = InvestigationStatus.FAILED
+        investigation.report_json = {
+            "error": "Etherscan API rate limit reached. Please retry in a few seconds.",
+            "error_type": "RATE_LIMIT"
+        }
+        db.commit()
+
+    except EtherscanInvalidAddressError as e:
+        db.rollback()
+        logger.error("Background investigation failed (Invalid Address)", seed_address=address, error=str(e))
+        investigation.status = InvestigationStatus.FAILED
+        investigation.report_json = {
+            "error": "The address format is invalid or not recognized by Etherscan.",
+            "error_type": "INVALID_ADDRESS"
+        }
+        db.commit()
+
+    except EtherscanAPIError as e:
+        db.rollback()
+        logger.error("Background investigation failed (API Error)", seed_address=address, error=str(e))
+        investigation.status = InvestigationStatus.FAILED
+        investigation.report_json = {
+            "error": f"Etherscan upstream API failure: {str(e)}",
+            "error_type": "API_FAILURE"
+        }
+        db.commit()
+
+    except ValueError as e:
+        db.rollback()
+        logger.error("Background investigation failed (No Transaction History)", seed_address=address, error=str(e))
+        investigation.status = InvestigationStatus.FAILED
+        investigation.report_json = {
+            "error": str(e),
+            "error_type": "NO_TX_HISTORY"
+        }
+        db.commit()
+
+    except Exception as e:
+        db.rollback()
+        logger.error("Background investigation failed (Unhandled Error)", seed_address=address, error=str(e))
+        investigation.status = InvestigationStatus.FAILED
+        investigation.report_json = {
+            "error": f"Internal agent reasoning/network pipeline error: {str(e)}",
+            "error_type": "UNKNOWN"
+        }
+        db.commit()
+
+    finally:
+        db.close()
+
+
 @router.post("", response_model=InvestigationCreateResponseSchema, status_code=status.HTTP_201_CREATED)
 def create_investigation(
     payload: InvestigationRequestSchema,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
-    """Creates a new autonomous forensic investigation.
-    
-    1. Crawls Etherscan to build the transaction network graph.
-    2. Runs 5 transaction pattern detectors (structuring, peel chain, fan-out/in, mixer contact, velocity).
-    3. Calculates ranked aggregate risk scores for all wallets.
-    4. Saves the investigation and flagged pattern events into Postgres.
-    """
+    """Creates a new autonomous forensic investigation by enqueuing a background pipeline task."""
     address = payload.address
     depth = payload.depth or 2
     max_nodes = payload.max_nodes or 200
@@ -124,78 +261,31 @@ def create_investigation(
     logger.info("Initializing forensic investigation", seed_address=address_lower, depth=depth, max_nodes=max_nodes)
 
     try:
-        # 1. Build graph
-        graph = build_wallet_graph(
-            db=db,
-            seed_address=address_lower,
-            depth=depth,
-            max_nodes=max_nodes
-        )
-
-        all_nodes = list(graph.nodes)
-
-        # 2. Execute all 5 detectors
-        p_structuring = detect_structuring(graph)
-        p_peel_chain = detect_peel_chain(graph)
-        p_fan_out_in = detect_fan_out_in(graph)
-        p_mixer_contact = detect_mixer_contact(graph)
-        p_velocity = detect_high_velocity(graph)
-
-        combined_patterns = p_structuring + p_peel_chain + p_fan_out_in + p_mixer_contact + p_velocity
-
-        # 3. Aggregate risk scoring
-        results = combine_and_score(combined_patterns, all_nodes)
-
-        # Find the aggregate risk score for the seed address
-        seed_risk_score = 0
-        for item in results["wallets"]:
-            if item["address"] == address_lower:
-                seed_risk_score = item["risk_score"]
-                break
-
-        # 4. Save to Database
-        # Convert Pydantic-compatible report details into a native dictionary
-        report_data = {
-            "wallets": results["wallets"],
-            "flagged_patterns_count": len(results["flagged_patterns"])
-        }
-
-        # Create investigation record
+        # Create investigation record in PENDING state
         investigation = Investigation(
             seed_address=address_lower,
-            status=InvestigationStatus.COMPLETE,
-            risk_score=seed_risk_score,
-            report_json=report_data
+            status=InvestigationStatus.PENDING,
+            risk_score=None,
+            report_json=None
         )
         db.add(investigation)
-        db.flush()  # Retrieve generated UUID
-
-        # Insert flagged patterns linked to this investigation
-        for p in results["flagged_patterns"]:
-            flagged_pat = FlaggedPattern(
-                investigation_id=investigation.id,
-                pattern_type=p["pattern_type"],
-                involved_addresses=p["involved_addresses"],
-                severity=p["severity"],
-                description=p["description"]
-            )
-            db.add(flagged_pat)
-
         db.commit()
 
-        logger.info(
-            "Forensic investigation successfully completed and saved",
-            investigation_id=str(investigation.id),
-            seed_address=address_lower,
-            seed_risk_score=seed_risk_score,
-            flagged_patterns_count=len(results["flagged_patterns"])
+        # Enqueue background task
+        background_tasks.add_task(
+            run_async_investigation,
+            investigation.id,
+            address_lower,
+            depth,
+            max_nodes
         )
 
+        logger.info("Forensic investigation task enqueued", investigation_id=str(investigation.id), seed_address=address_lower)
         return InvestigationCreateResponseSchema(investigation_id=str(investigation.id))
 
     except Exception as e:
         db.rollback()
-        logger.error("Forensic investigation failed", seed_address=address_lower, error=str(e))
+        logger.error("Forensic investigation creation failed", seed_address=address_lower, error=str(e))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to execute forensic investigation: {str(e)}"
@@ -284,3 +374,40 @@ def chat_with_investigation(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to execute chat conversation: {str(e)}"
         )
+
+
+class InvestigationResponseSchema(BaseModel):
+    id: str
+    seed_address: str
+    status: str
+    risk_score: Optional[float] = None
+    report_json: Optional[Any] = None
+    created_at: str
+
+@router.get("/{id}", response_model=InvestigationResponseSchema)
+def get_investigation(id: str, db: Session = Depends(get_db)):
+    """Fetch the status and results of a forensic investigation."""
+    try:
+        investigation_uuid = uuid.UUID(id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid UUID format for investigation ID."
+        )
+
+    investigation = db.query(Investigation).filter(Investigation.id == investigation_uuid).first()
+    if not investigation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Investigation with ID {id} not found."
+        )
+
+    return InvestigationResponseSchema(
+        id=str(investigation.id),
+        seed_address=investigation.seed_address,
+        status=investigation.status.value if hasattr(investigation.status, "value") else str(investigation.status),
+        risk_score=investigation.risk_score,
+        report_json=investigation.report_json,
+        created_at=investigation.created_at.isoformat() if investigation.created_at else ""
+    )
+
