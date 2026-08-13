@@ -1,3 +1,4 @@
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -5,6 +6,7 @@ from typing import Optional, Any
 import structlog
 
 from app.core.db import get_db
+from app.agents.investigation_agent import InvestigationAgent, InvestigationReportSchema
 from app.models.investigation import Investigation, InvestigationStatus
 from app.models.flagged_pattern import FlaggedPattern
 from app.services.graph_builder import build_wallet_graph, graph_summary, graph_to_json
@@ -196,4 +198,32 @@ def create_investigation(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to execute forensic investigation: {str(e)}"
+        )
+
+
+@router.post("/{id}/generate-report", response_model=InvestigationReportSchema)
+def generate_investigation_report(id: str, db: Session = Depends(get_db)):
+    """Runs the AI forensic investigator agent to analyze the transaction graph and patterns."""
+    try:
+        investigation_uuid = uuid.UUID(id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid UUID format for investigation ID."
+        )
+
+    try:
+        agent = InvestigationAgent(db, investigation_uuid)
+        report = agent.generate_report()
+        return report
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+    except Exception as e:
+        logger.error("AI report generation failed", id=id, error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate investigation report: {str(e)}"
         )
