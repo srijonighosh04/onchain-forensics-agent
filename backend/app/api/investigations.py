@@ -7,6 +7,7 @@ import structlog
 
 from app.core.db import get_db
 from app.agents.investigation_agent import InvestigationAgent, InvestigationReportSchema
+from app.agents.investigation_chat import InvestigationChatAgent, ChatRequestSchema, ChatResponseSchema, ChatMessage
 from app.models.investigation import Investigation, InvestigationStatus
 from app.models.flagged_pattern import FlaggedPattern
 from app.services.graph_builder import build_wallet_graph, graph_summary, graph_to_json
@@ -226,4 +227,60 @@ def generate_investigation_report(id: str, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to generate investigation report: {str(e)}"
+        )
+
+
+# Global in-memory chat session cache mapping investigation_id (UUID string) -> list of message dicts
+conversation_sessions: dict[str, list[dict[str, str]]] = {}
+
+@router.post("/{id}/chat", response_model=ChatResponseSchema)
+def chat_with_investigation(
+    id: str,
+    payload: ChatRequestSchema,
+    db: Session = Depends(get_db)
+):
+    """Enables follow-up conversation about an investigation, maintaining in-memory session history."""
+    try:
+        investigation_uuid = uuid.UUID(id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid UUID format for investigation ID."
+        )
+
+    # Check if investigation exists
+    investigation = db.query(Investigation).filter(Investigation.id == investigation_uuid).first()
+    if not investigation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Investigation with ID {id} not found."
+        )
+
+    session_key = str(investigation_uuid)
+    if payload.conversation_history is not None:
+        history = [msg.model_dump() for msg in payload.conversation_history]
+    else:
+        history = conversation_sessions.get(session_key, [])
+
+    try:
+        agent = InvestigationChatAgent(db, investigation_uuid)
+        response, updated_history = agent.chat(payload.message, history)
+        
+        # Update in-memory state
+        conversation_sessions[session_key] = updated_history
+        
+        return ChatResponseSchema(
+            response=response,
+            conversation_history=[ChatMessage(**msg) for msg in updated_history]
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+    except Exception as e:
+        logger.error("Chat agent execution failed", id=id, error=str(e))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to execute chat conversation: {str(e)}"
         )
