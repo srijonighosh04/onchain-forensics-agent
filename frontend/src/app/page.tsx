@@ -120,8 +120,16 @@ export default function Home() {
               ON-CHAIN FORENSICS CORE
             </span>
           </div>
-          <div className="text-xs text-neutral-500 tracking-wider">
-            STATUS: SECURE_ENVIRONMENT
+          <div className="flex items-center gap-4">
+            <button
+              onClick={() => router.push("/history")}
+              className="text-xs text-neutral-400 hover:text-neutral-200 border border-neutral-850 bg-neutral-900/50 px-3 py-1.5 rounded transition-all"
+            >
+              VIEW_HISTORY
+            </button>
+            <div className="text-xs text-neutral-500 tracking-wider hidden sm:block">
+              STATUS: SECURE_ENVIRONMENT
+            </div>
           </div>
         </div>
       </header>

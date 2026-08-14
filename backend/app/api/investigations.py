@@ -347,16 +347,23 @@ def chat_with_investigation(
         )
 
     session_key = str(investigation_uuid)
-    if payload.conversation_history is not None:
+    report_json_data = dict(investigation.report_json) if investigation.report_json else {}
+
+    if payload.conversation_history is not None and len(payload.conversation_history) > 0:
         history = [msg.model_dump() for msg in payload.conversation_history]
     else:
-        history = conversation_sessions.get(session_key, [])
+        history = report_json_data.get("chat_history", [])
 
     try:
         agent = InvestigationChatAgent(db, investigation_uuid)
         response, updated_history = agent.chat(payload.message, history)
         
-        # Update in-memory state
+        # Update database state and commit
+        report_json_data["chat_history"] = updated_history
+        investigation.report_json = report_json_data
+        db.commit()
+
+        # Sync in-memory session cache
         conversation_sessions[session_key] = updated_history
         
         return ChatResponseSchema(
@@ -383,6 +390,36 @@ class InvestigationResponseSchema(BaseModel):
     risk_score: Optional[float] = None
     report_json: Optional[Any] = None
     created_at: str
+
+@router.get("", response_model=list[InvestigationResponseSchema])
+def list_investigations(
+    limit: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db)
+):
+    """List past forensic investigations sorted by creation date descending."""
+    investigations = db.query(Investigation).order_by(Investigation.created_at.desc()).limit(limit).all()
+    
+    response = []
+    for inv in investigations:
+        report_json_data = dict(inv.report_json) if inv.report_json else {}
+        clean_report_json = {
+            "wallets_count": len(report_json_data.get("wallets", [])),
+            "flagged_patterns_count": report_json_data.get("flagged_patterns_count", 0),
+            "error": report_json_data.get("error"),
+            "error_type": report_json_data.get("error_type")
+        }
+        
+        response.append(
+            InvestigationResponseSchema(
+                id=str(inv.id),
+                seed_address=inv.seed_address,
+                status=inv.status.value if hasattr(inv.status, "value") else str(inv.status),
+                risk_score=inv.risk_score,
+                report_json=clean_report_json,
+                created_at=inv.created_at.isoformat() if inv.created_at else ""
+            )
+        )
+    return response
 
 @router.get("/{id}", response_model=InvestigationResponseSchema)
 def get_investigation(id: str, db: Session = Depends(get_db)):

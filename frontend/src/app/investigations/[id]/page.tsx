@@ -45,6 +45,7 @@ interface InvestigationData {
     wallets?: WalletItem[];
     report?: ComplianceReport;
     flagged_patterns?: FlaggedPatternItem[];
+    chat_history?: ChatMessage[];
     error?: string;
     error_type?: string;
   } | null;
@@ -96,6 +97,7 @@ export default function InvestigationDetail() {
   const [chatInput, setChatInput] = useState("");
   const [isChatSending, setIsChatSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
@@ -127,7 +129,7 @@ export default function InvestigationDetail() {
     if (chatEndRef.current) {
       chatEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [chatMessages]);
+  }, [chatMessages, chatOpen]);
 
   // 2. Fetch/Poll status and read report results
   useEffect(() => {
@@ -225,6 +227,15 @@ export default function InvestigationDetail() {
     };
   }, [id]);
 
+  // Load chat history from report_json on data fetch
+  useEffect(() => {
+    if (data?.report_json?.chat_history) {
+      setChatMessages(data.report_json.chat_history);
+    } else {
+      setChatMessages([]);
+    }
+  }, [data]);
+
   // Fetch Graph Data
   useEffect(() => {
     if (!data?.seed_address) return;
@@ -267,7 +278,8 @@ export default function InvestigationDetail() {
     setIsChatSending(true);
 
     const newMsg: ChatMessage = { role: "user", content: messageText };
-    setChatMessages((prev) => [...prev, newMsg]);
+    const updatedMessages = [...chatMessages, newMsg];
+    setChatMessages(updatedMessages);
     setChatInput("");
 
     try {
@@ -500,11 +512,7 @@ export default function InvestigationDetail() {
     return elements;
   }, [nodesToRender, edgesToRender, walletsRiskMap, walletsEntityMap, data?.seed_address]);
 
-  // Cytoscape layout and instantiation
-  // JUSTIFICATION: We use Cytoscape.js for directed multigraph rendering because:
-  // 1. It natively supports parallel bezier edge curves, preventing overlapping multi-transaction links.
-  // 2. It bypasses hydration mismatch issues in React 19 / Next.js since it interacts inside standard useEffect hooks.
-  // 3. It runs in pure DOM-level contexts at 60fps for graphs of 100-200 nodes.
+  // Cytoscape instantiation
   useEffect(() => {
     if (!containerRef.current || cyElements.length === 0) return;
 
@@ -648,6 +656,61 @@ export default function InvestigationDetail() {
     );
   }, [selectedNode, report?.timeline]);
 
+  // Parse chat messages text to find EVM addresses and tx hashes, making them clickable
+  const parseMessageContent = (text: string) => {
+    const regex = /(0x[a-fA-F0-9]{40,64})\b/g;
+    
+    if (!text) return "";
+
+    const parts = text.split(regex);
+    return parts.map((part, index) => {
+      if (regex.test(part)) {
+        const isTx = part.length === 66;
+        if (isTx) {
+          return (
+            <a
+              key={index}
+              href={`https://etherscan.io/tx/${part}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-emerald-400 hover:text-emerald-300 hover:underline font-mono break-all inline"
+              title="View Transaction on Etherscan"
+            >
+              {part.slice(0, 6)}...{part.slice(-4)} ↗
+            </a>
+          );
+        } else {
+          return (
+            <button
+              key={index}
+              onClick={() => {
+                if (cyRef.current) {
+                  const node = cyRef.current.getElementById(part);
+                  if (node && node.length > 0) {
+                    setSelectedNode(node.data());
+                    cyRef.current.elements().addClass("dimmed");
+                    node.closedNeighborhood().removeClass("dimmed").addClass("highlighted");
+                    (cyRef.current as any).animate({
+                      center: node,
+                      zoom: Math.max(cyRef.current.zoom(), 1.4)
+                    }, { duration: 300 });
+                  } else {
+                    alert(`Address ${part} is not present in the current transaction graph view.`);
+                  }
+                }
+              }}
+              className="text-emerald-400 hover:text-emerald-300 hover:underline font-mono font-bold cursor-pointer inline bg-neutral-900 border border-neutral-800 px-1 py-0.5 rounded text-[10px]"
+              title="Click to highlight in Transaction Graph"
+            >
+              {part.slice(0, 6)}...{part.slice(-4)}
+            </button>
+          );
+        }
+      }
+      return part;
+    });
+  };
+
   // Utility format helpers
   const formatEthValue = (value: string | undefined): string => {
     if (!value) return "0 ETH";
@@ -674,8 +737,79 @@ export default function InvestigationDetail() {
     }
   };
 
-  // Render Loading Terminal
+  // SKELETON LOADERS: Render loading skeleton dashboards for completed investigations instead of scrolling terminal text
+  const SkeletonCard = () => (
+    <div className="border border-neutral-850 bg-neutral-900/10 rounded p-6 space-y-4 animate-pulse">
+      <div className="h-3.5 bg-neutral-900 rounded w-1/4" />
+      <div className="space-y-2">
+        <div className="h-3 bg-neutral-900 rounded w-full" />
+        <div className="h-3 bg-neutral-900 rounded w-5/6" />
+        <div className="h-3 bg-neutral-900 rounded w-2/3" />
+      </div>
+    </div>
+  );
+
+  const SkeletonGraph = () => (
+    <div className="border border-neutral-850 bg-neutral-900/10 rounded p-6 h-[500px] flex flex-col justify-between animate-pulse">
+      <div className="flex justify-between items-center w-full">
+        <div className="h-3.5 bg-neutral-900 rounded w-1/3" />
+        <div className="h-6 bg-neutral-900 rounded w-16" />
+      </div>
+      <div className="flex-1 flex items-center justify-center">
+        <div className="w-40 h-40 rounded-full border border-neutral-900 flex items-center justify-center relative">
+          <div className="w-28 h-28 rounded-full border border-dashed border-neutral-900" />
+          <div className="w-16 h-16 rounded-full border border-neutral-900" />
+          <div className="absolute top-4 left-6 w-3 h-3 bg-neutral-900 rounded-full" />
+          <div className="absolute bottom-6 right-8 w-3 h-3 bg-neutral-900 rounded-full" />
+        </div>
+      </div>
+      <div className="h-8 bg-neutral-900 rounded w-1/2" />
+    </div>
+  );
+
+  // Render Loader Skeleton screen (for complete investigations) or Terminal log screens (for in-progress/pending runs)
   if (loading) {
+    if (data && data.status === "complete") {
+      return (
+        <div className="min-h-screen bg-neutral-950 text-neutral-100 font-mono flex flex-col justify-between selection:bg-emerald-500 selection:text-neutral-950">
+          <header className="border-b border-neutral-800 bg-neutral-950 px-6 h-16 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="w-6 h-6 rounded bg-emerald-500 flex items-center justify-center font-bold text-neutral-950 text-sm">ØF</div>
+              <span className="font-semibold tracking-tight text-neutral-200 text-xs">ON-CHAIN FORENSICS CORE</span>
+            </div>
+          </header>
+
+          <main className="max-w-7xl w-full mx-auto px-6 py-8 space-y-8 flex-1 animate-pulse">
+            <div className="border border-neutral-850 bg-neutral-900/10 rounded p-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+              <div className="space-y-2 flex-1">
+                <div className="h-3 bg-neutral-900 rounded w-16" />
+                <div className="h-5 bg-neutral-900 rounded w-1/2" />
+              </div>
+              <div className="flex gap-4">
+                <div className="h-10 bg-neutral-900 rounded w-24" />
+                <div className="h-10 bg-neutral-900 rounded w-32" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-8">
+              <div className="xl:col-span-6 space-y-8">
+                <SkeletonCard />
+                <SkeletonCard />
+                <SkeletonCard />
+              </div>
+              <div className="xl:col-span-6">
+                <SkeletonGraph />
+              </div>
+            </div>
+          </main>
+          
+          <footer className="border-t border-neutral-900 py-6 bg-neutral-950 text-center text-xs text-neutral-600">
+            LOADING_FORENSIC_WORKSPACE_METRICS
+          </footer>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen bg-neutral-950 text-neutral-100 font-mono flex flex-col justify-between selection:bg-emerald-500 selection:text-neutral-950">
         <header className="border-b border-neutral-800 bg-neutral-950 px-6 h-16 flex items-center justify-between">
@@ -751,7 +885,7 @@ export default function InvestigationDetail() {
     );
   }
 
-  // Render Dashboard Workspace
+  // Render Completed Dashboard Workspace
   const seedRiskColors = getRiskColor(data?.risk_score ?? 0);
   const confidenceColors = getConfidenceColor(report?.confidence_level ?? "low");
 
@@ -775,12 +909,20 @@ export default function InvestigationDetail() {
             </span>
           </div>
         </div>
-        <button
-          onClick={() => router.push("/")}
-          className="text-xs text-neutral-400 hover:text-neutral-200 border border-neutral-800 bg-neutral-900 px-3 py-1.5 rounded transition-all"
-        >
-          NEW_SEARCH
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/history")}
+            className="text-xs text-neutral-400 hover:text-neutral-200 border border-neutral-800 bg-neutral-900 px-3 py-1.5 rounded transition-all"
+          >
+            VIEW_HISTORY
+          </button>
+          <button
+            onClick={() => router.push("/")}
+            className="text-xs text-neutral-400 hover:text-neutral-200 border border-neutral-800 bg-neutral-900 px-3 py-1.5 rounded transition-all"
+          >
+            NEW_SEARCH
+          </button>
+        </div>
       </header>
 
       {/* Main Grid Wrapper */}
@@ -957,6 +1099,11 @@ export default function InvestigationDetail() {
                 </div>
               </div>
 
+              {/* Mobile Responsiveness Warning Notice */}
+              <div className="xl:hidden px-3 py-2 mb-3 bg-neutral-900/60 border border-neutral-800 text-[10px] text-neutral-400 font-sans tracking-wide rounded">
+                ℹ️ Mobile Notice: Transaction network graph is optimized for desktop viewports. Toggle SIMPLIFY_GRAPH or use zoom/pan controls to navigate.
+              </div>
+
               {/* Performance Node Count Warning */}
               {totalNodesCount > 100 && (
                 <div className="mb-3 px-3 py-2 bg-amber-950/20 border border-amber-900/40 text-amber-400 rounded flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[10px]">
@@ -976,10 +1123,22 @@ export default function InvestigationDetail() {
 
               {/* Visualizer Canvas Wrapper */}
               <div className="relative border border-neutral-850 bg-neutral-950 rounded flex-1 flex flex-col min-h-[460px] overflow-hidden">
+                {/* SKELETON GRAPH: Render loaded placeholder patterns instead of simple spinners */}
                 {graphLoading && (
-                  <div className="absolute inset-0 bg-neutral-950/80 flex flex-col items-center justify-center space-y-3 z-20">
-                    <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
-                    <span className="text-xs text-neutral-400 font-mono animate-pulse">Syncing transaction history...</span>
+                  <div className="absolute inset-0 bg-neutral-950/85 flex flex-col justify-between p-6 animate-pulse z-20">
+                    <div className="flex justify-between items-center w-full">
+                      <div className="h-4 bg-neutral-900 rounded w-1/4" />
+                      <div className="h-4 bg-neutral-900 rounded w-12" />
+                    </div>
+                    <div className="flex-1 flex items-center justify-center">
+                      <div className="w-36 h-36 rounded-full border border-neutral-900 flex items-center justify-center relative">
+                        <div className="w-24 h-24 rounded-full border border-dashed border-neutral-900" />
+                        <div className="w-12 h-12 rounded-full border border-neutral-900" />
+                        <div className="absolute top-4 left-6 w-3 h-3 bg-neutral-900 rounded-full" />
+                        <div className="absolute bottom-6 right-8 w-3.5 h-3.5 bg-neutral-900 rounded-full" />
+                      </div>
+                    </div>
+                    <div className="h-6 bg-neutral-900 rounded w-1/3" />
                   </div>
                 )}
 
@@ -1001,7 +1160,7 @@ export default function InvestigationDetail() {
                 <div ref={containerRef} className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing" />
 
                 {/* Zoom & Pan Overlay Toolbar */}
-                <div className="absolute bottom-4 left-4 z-10 flex flex-col gap-1.5 animate-fade-in">
+                <div className="absolute bottom-4 left-4 z-10 flex flex-col gap-1.5">
                   <button
                     onClick={() => cyRef.current?.zoom(cyRef.current.zoom() * 1.2)}
                     title="Zoom In"
@@ -1165,8 +1324,8 @@ export default function InvestigationDetail() {
                     <div className="pt-4 border-t border-neutral-900 mt-4">
                       <button
                         onClick={() => {
+                          setChatOpen(true);
                           handleSendChat(`Why is wallet ${selectedNode.address} flagged?`);
-                          chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
                         }}
                         className="w-full bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-bold text-[9px] py-2 rounded transition-all tracking-widest uppercase"
                       >
@@ -1182,116 +1341,144 @@ export default function InvestigationDetail() {
 
         </div>
 
-        {/* Chat follow-up Console Container */}
-        <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
-          <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-4">
-            V. CONVERSATIONAL_FOLLOW_UP
-          </h2>
+      </main>
+
+      {/* Floating Chat Assistant Panel Toggle Button (glowing badge) */}
+      <button
+        onClick={() => setChatOpen(true)}
+        className="fixed bottom-6 right-6 z-40 bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-bold px-5 py-3 rounded-full flex items-center gap-2 shadow-2xl transition-all border border-emerald-400/50 hover:scale-105 active:scale-95 group font-mono text-xs uppercase animate-pulse"
+      >
+        <span className="relative flex h-2 w-2">
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-neutral-950 opacity-75"></span>
+          <span className="relative inline-flex rounded-full h-2 w-2 bg-neutral-950"></span>
+        </span>
+        Chat Agent
+      </button>
+
+      {/* Collapsible Chat Sidebar Panel scoped to current investigation */}
+      {chatOpen && (
+        <div className="fixed top-0 right-0 h-full w-[420px] max-w-full bg-neutral-950/98 border-l border-neutral-850 z-50 flex flex-col justify-between shadow-2xl font-mono animate-slide-in backdrop-blur-md">
           
-          <div className="flex flex-col h-[400px] border border-neutral-850 bg-neutral-950 rounded overflow-hidden">
-            
-            {/* Messages Screen */}
-            <div className="flex-1 p-5 overflow-y-auto space-y-4 text-xs">
-              <div className="text-neutral-500 italic font-sans leading-relaxed">
-                Consult with the AI compliance investigator about the timeline, suspicious transaction flows, or pattern specifics. Only answers grounded in this investigation workspace data will be resolved.
-              </div>
-              
-              {chatMessages.map((msg, idx) => (
-                <div
-                  key={idx}
-                  className={`flex flex-col space-y-1 ${msg.role === "user" ? "items-end" : "items-start"}`}
-                >
-                  <span className="text-[9px] text-neutral-500 uppercase tracking-widest">
-                    {msg.role === "user" ? "OPERATOR" : "COMPLIANCE_AGENT"}
-                  </span>
-                  
-                  <div
-                    className={`p-3.5 rounded max-w-[85%] whitespace-pre-wrap font-sans leading-relaxed ${
-                      msg.role === "user"
-                        ? "bg-neutral-850 text-neutral-200 border border-neutral-800"
-                        : "bg-neutral-900 text-neutral-300 border border-neutral-800"
-                    }`}
-                  >
-                    {msg.content}
-                  </div>
-                </div>
-              ))}
+          {/* Sidebar Header */}
+          <div className="p-4 border-b border-neutral-900 bg-neutral-900/30 flex items-center justify-between">
+            <div className="flex flex-col">
+              <span className="text-xs font-bold text-emerald-400 uppercase tracking-widest">
+                Compliance Chat Assistant
+              </span>
+              <span className="text-[8px] text-neutral-500 uppercase mt-0.5">
+                Investigation Scope: {data?.id.slice(0, 8)}...
+              </span>
+            </div>
+            <button
+              onClick={() => setChatOpen(false)}
+              className="text-xs text-neutral-400 hover:text-neutral-100 border border-neutral-850 bg-neutral-900/60 px-2.5 py-1 rounded transition-colors"
+            >
+              CLOSE
+            </button>
+          </div>
 
-              {isChatSending && (
-                <div className="flex flex-col space-y-1 items-start">
-                  <span className="text-[9px] text-neutral-500 uppercase">COMPLIANCE_AGENT</span>
-                  <div className="p-3.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-500 animate-pulse font-sans">
-                    Analyzing database metrics and compiling response...
-                  </div>
-                </div>
-              )}
-
-              {chatError && (
-                <div className="bg-red-500/10 border border-red-500/20 text-red-400 p-3.5 rounded">
-                  <span className="font-bold">AGENT ERROR:</span> {chatError}
-                </div>
-              )}
-              <div ref={chatEndRef} />
+          {/* Messages Panel */}
+          <div className="flex-1 p-5 overflow-y-auto space-y-4 text-[11px] leading-relaxed">
+            <div className="text-neutral-500 italic font-sans">
+              Consult with the AI compliance investigator about the timeline, suspicious transaction flows, or pattern specifics. Click any wallet address in the answers to highlight the node in the transaction graph layout.
             </div>
 
-            {/* Quick Queries Prompts */}
-            <div className="px-5 py-2.5 border-t border-neutral-900/60 bg-neutral-900/10 flex flex-wrap gap-2.5 items-center">
-              <span className="text-[9px] text-neutral-500 uppercase">QUICK_QUERIES:</span>
+            {chatMessages.map((msg, idx) => (
+              <div
+                key={idx}
+                className={`flex flex-col space-y-1 ${msg.role === "user" ? "items-end" : "items-start"}`}
+              >
+                <span className="text-[8px] text-neutral-500 uppercase tracking-widest">
+                  {msg.role === "user" ? "OPERATOR" : "COMPLIANCE_AGENT"}
+                </span>
+                
+                <div
+                  className={`p-3 rounded max-w-[90%] whitespace-pre-wrap font-sans ${
+                    msg.role === "user"
+                      ? "bg-neutral-900 border border-neutral-850 text-neutral-200"
+                      : "bg-neutral-900/40 border border-neutral-900 text-neutral-300"
+                  }`}
+                >
+                  {parseMessageContent(msg.content)}
+                </div>
+              </div>
+            ))}
+
+            {isChatSending && (
+              <div className="flex flex-col space-y-1 items-start">
+                <span className="text-[8px] text-neutral-500 uppercase">COMPLIANCE_AGENT</span>
+                <div className="p-3 rounded bg-neutral-900/20 border border-neutral-900 text-neutral-500 animate-pulse font-sans">
+                  Analyzing metrics and compiling response...
+                </div>
+              </div>
+            )}
+
+            {chatError && (
+              <div className="bg-red-500/10 border border-red-500/20 text-red-400 p-3 rounded">
+                <span className="font-bold">AGENT ERROR:</span> {chatError}
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* Quick Queries Suggestions */}
+          <div className="px-4 py-2 bg-neutral-900/20 border-t border-neutral-900/40 flex flex-col gap-1.5">
+            <span className="text-[8px] text-neutral-500 uppercase block tracking-wider mb-0.5">QUICK_QUERIES:</span>
+            <div className="flex flex-wrap gap-1.5">
               <button
                 onClick={() => handleSendChat(`Why is wallet ${data?.seed_address} flagged?`)}
                 disabled={isChatSending}
-                className="text-[10px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2.5 py-1 rounded transition-all border border-neutral-850"
+                className="text-[9px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2 py-0.5 rounded transition-all border border-neutral-850 truncate max-w-[170px]"
               >
                 "Why is wallet flagged?"
               </button>
               <button
                 onClick={() => handleSendChat("Which wallet in this graph has the highest risk score and why?")}
                 disabled={isChatSending}
-                className="text-[10px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2.5 py-1 rounded transition-all border border-neutral-850"
+                className="text-[9px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2 py-0.5 rounded transition-all border border-neutral-850"
               >
                 "Highest risk wallet?"
               </button>
               <button
                 onClick={() => handleSendChat("What's the total amount that moved through the transactions?")}
                 disabled={isChatSending}
-                className="text-[10px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2.5 py-1 rounded transition-all border border-neutral-850"
+                className="text-[9px] text-neutral-400 hover:text-neutral-200 bg-neutral-900 hover:bg-neutral-850 px-2 py-0.5 rounded transition-all border border-neutral-850"
               >
                 "Total volume moved?"
               </button>
             </div>
-
-            {/* Input Line */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSendChat(chatInput);
-              }}
-              className="border-t border-neutral-850 bg-neutral-950 p-3 flex gap-3"
-            >
-              <div className="flex-1 bg-neutral-900 border border-neutral-800 focus-within:border-emerald-500/50 rounded flex items-center px-3.5 transition-all">
-                <span className="text-emerald-500 text-xs mr-2 font-bold select-none">&gt;</span>
-                <input
-                  type="text"
-                  placeholder="Ask a follow-up question..."
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  disabled={isChatSending}
-                  className="flex-1 bg-transparent py-3 text-xs text-neutral-200 outline-none placeholder-neutral-700"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={isChatSending || !chatInput.trim()}
-                className="bg-emerald-500 text-neutral-950 hover:bg-emerald-400 disabled:bg-neutral-850 disabled:text-neutral-700 font-bold text-xs px-6 py-3 rounded transition-all uppercase tracking-wider"
-              >
-                SEND
-              </button>
-            </form>
-
           </div>
-        </section>
 
-      </main>
+          {/* Form Input Footer */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSendChat(chatInput);
+            }}
+            className="border-t border-neutral-900 bg-neutral-950 p-3 flex gap-2"
+          >
+            <div className="flex-1 bg-neutral-900 border border-neutral-850 focus-within:border-emerald-500/50 rounded flex items-center px-3 transition-all">
+              <span className="text-emerald-500 text-[10px] mr-1.5 font-bold select-none">&gt;</span>
+              <input
+                type="text"
+                placeholder="Ask compliance agent..."
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                disabled={isChatSending}
+                className="flex-1 bg-transparent py-2.5 text-[10px] text-neutral-200 outline-none placeholder-neutral-700 font-mono"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isChatSending || !chatInput.trim()}
+              className="bg-emerald-500 text-neutral-950 hover:bg-emerald-400 disabled:bg-neutral-900 disabled:text-neutral-700 font-bold text-[9px] px-4 py-2.5 rounded transition-all uppercase tracking-wider"
+            >
+              SEND
+            </button>
+          </form>
+
+        </div>
+      )}
 
       {/* Footer */}
       <footer className="border-t border-neutral-900 py-6 bg-neutral-950/50 text-center text-xs text-neutral-600 tracking-wider">
