@@ -168,18 +168,7 @@ Rather than utilizing a single-shot LLM prompt to summarize the graph, the syste
 
 ---
 
-## 7. Screenshots Section
-
-*(Placeholders: Add real-world running application images here)*
-
-*   **Landing Console Workspace**: `[Screenshot: Landing page with seed address search box, system specs, and demo profiles]`
-*   **Forensic Report Dashboard**: `[Screenshot: Interactive dual-panel layout showing text compliance report and Cytoscape.js transaction multigraph]`
-*   **Compliance Chat Drawer**: `[Screenshot: Slide-out chat sidebar with clickable EVM wallet highlight links and Etherscan transaction anchors]`
-*   **Historical Trace Logs**: `[Screenshot: Investigation history listing aggregate risk profiles and completion status tags]`
-
----
-
-## 8. Disclaimer
+## 7. Disclaimer
 
 > [!WARNING]
 > **Educational and Portfolio Project**: This application is built as an educational demonstration of blockchain forensic patterns and agentic reasoning. It is **not** a certified AML compliance tool, is not audited for enterprise security, and should not be used for production compliance reporting.
