@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import { useParams, useRouter } from "next/navigation";
+import cytoscape from "cytoscape";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -27,6 +28,14 @@ interface WalletItem {
   label: string | null;
 }
 
+interface FlaggedPatternItem {
+  id: number;
+  pattern_type: string;
+  involved_addresses: string[];
+  severity: number;
+  description: string;
+}
+
 interface InvestigationData {
   id: string;
   seed_address: string;
@@ -35,6 +44,7 @@ interface InvestigationData {
   report_json: {
     wallets?: WalletItem[];
     report?: ComplianceReport;
+    flagged_patterns?: FlaggedPatternItem[];
     error?: string;
     error_type?: string;
   } | null;
@@ -44,6 +54,27 @@ interface InvestigationData {
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
+}
+
+interface GraphNode {
+  id: string;
+  label: string | null;
+  entity_type: string | null;
+  risk_score: number;
+}
+
+interface GraphEdge {
+  source: string;
+  target: string;
+  tx_hash: string;
+  value: string;
+  timestamp: string | null;
+  token: string | null;
+}
+
+interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
 }
 
 export default function InvestigationDetail() {
@@ -68,6 +99,17 @@ export default function InvestigationDetail() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
+
+  // Graph states
+  const [graphData, setGraphData] = useState<GraphData | null>(null);
+  const [graphLoading, setGraphLoading] = useState(false);
+  const [graphError, setGraphError] = useState<string | null>(null);
+  const [selectedNode, setSelectedNode] = useState<any | null>(null);
+  const [hoveredEdge, setHoveredEdge] = useState<any | null>(null);
+  const [simplifyGraph, setSimplifyGraph] = useState(false);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const cyRef = useRef<cytoscape.Core | null>(null);
 
   // 1. Loading logs animation helper
   const addLog = (text: string) => {
@@ -183,7 +225,42 @@ export default function InvestigationDetail() {
     };
   }, [id]);
 
-  // 3. Handle sending chat message
+  // Fetch Graph Data
+  useEffect(() => {
+    if (!data?.seed_address) return;
+
+    let isMounted = true;
+    const fetchGraph = async () => {
+      setGraphLoading(true);
+      setGraphError(null);
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/investigations/${data.seed_address}/graph`);
+        if (!response.ok) {
+          throw new Error("Failed to load transaction network graph.");
+        }
+        const gData = await response.json();
+        if (isMounted) {
+          setGraphData(gData);
+        }
+      } catch (err: any) {
+        console.error(err);
+        if (isMounted) {
+          setGraphError(err.message || "Error fetching graph data.");
+        }
+      } finally {
+        if (isMounted) {
+          setGraphLoading(false);
+        }
+      }
+    };
+
+    fetchGraph();
+    return () => {
+      isMounted = false;
+    };
+  }, [data?.seed_address]);
+
+  // Handle sending chat message
   const handleSendChat = async (messageText: string) => {
     if (!messageText.trim() || isChatSending) return;
     setChatError(null);
@@ -233,11 +310,11 @@ export default function InvestigationDetail() {
   };
 
   // Color mapping utilities
-  const getRiskColor = (score: number | null): { text: string; bg: string; border: string } => {
-    if (score === null) return { text: "text-neutral-400", bg: "bg-neutral-900", border: "border-neutral-800" };
-    if (score >= 70) return { text: "text-red-400", bg: "bg-red-950/30", border: "border-red-900/50" };
-    if (score >= 30) return { text: "text-amber-400", bg: "bg-amber-950/30", border: "border-amber-900/50" };
-    return { text: "text-emerald-400", bg: "bg-emerald-950/30", border: "border-emerald-900/50" };
+  const getRiskColor = (score: number | null): { text: string; bg: string; border: string; hex: string } => {
+    if (score === null) return { text: "text-neutral-400", bg: "bg-neutral-900", border: "border-neutral-800", hex: "#737373" };
+    if (score >= 70) return { text: "text-red-400", bg: "bg-red-950/30", border: "border-red-900/50", hex: "#ef4444" };
+    if (score >= 30) return { text: "text-amber-400", bg: "bg-amber-950/30", border: "border-amber-900/50", hex: "#f59e0b" };
+    return { text: "text-emerald-400", bg: "bg-emerald-950/30", border: "border-emerald-900/50", hex: "#10b981" };
   };
 
   const getConfidenceColor = (level: string): string => {
@@ -251,7 +328,353 @@ export default function InvestigationDetail() {
     }
   };
 
-  // 4. Render Loading Terminal
+  // Risk scores lookup maps for graph overrides
+  const walletsRiskMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (data?.report_json?.wallets) {
+      data.report_json.wallets.forEach((w) => {
+        map[w.address.toLowerCase()] = w.risk_score;
+      });
+    }
+    return map;
+  }, [data?.report_json?.wallets]);
+
+  const walletsEntityMap = useMemo(() => {
+    const map: Record<string, { entity_type: string; label: string | null }> = {};
+    if (data?.report_json?.wallets) {
+      data.report_json.wallets.forEach((w) => {
+        map[w.address.toLowerCase()] = {
+          entity_type: w.entity_type,
+          label: w.label
+        };
+      });
+    }
+    return map;
+  }, [data?.report_json?.wallets]);
+
+  // Simplify graph: hide low-risk leaf nodes (degree <= 1 and risk_score < 30)
+  const nodesToRender = useMemo(() => {
+    if (!graphData) return [];
+    if (!simplifyGraph) return graphData.nodes;
+
+    // Calculate connections mapping
+    const connMap: Record<string, Set<string>> = {};
+    graphData.edges.forEach((e) => {
+      const u = e.source.toLowerCase();
+      const v = e.target.toLowerCase();
+      if (!connMap[u]) connMap[u] = new Set();
+      if (!connMap[v]) connMap[v] = new Set();
+      connMap[u].add(v);
+      connMap[v].add(u);
+    });
+
+    return graphData.nodes.filter((node) => {
+      const addr = node.id.toLowerCase();
+      // Keep seed address
+      if (addr === data?.seed_address?.toLowerCase()) return true;
+
+      // Keep if high risk score
+      const score = walletsRiskMap[addr] ?? node.risk_score ?? 0;
+      if (score >= 30) return true;
+
+      // Keep if it is not a leaf node (degree > 1)
+      const degree = connMap[addr]?.size ?? 0;
+      if (degree <= 1) return false;
+
+      return true;
+    });
+  }, [graphData, simplifyGraph, walletsRiskMap, data?.seed_address]);
+
+  const edgesToRender = useMemo(() => {
+    if (!graphData) return [];
+    const activeNodes = new Set(nodesToRender.map((n) => n.id.toLowerCase()));
+    return graphData.edges.filter((e) =>
+      activeNodes.has(e.source.toLowerCase()) && activeNodes.has(e.target.toLowerCase())
+    );
+  }, [graphData, nodesToRender]);
+
+  // Format Cytoscape elements
+  const cyElements = useMemo(() => {
+    const elements: cytoscape.ElementDefinition[] = [];
+
+    // Add nodes
+    nodesToRender.forEach((node) => {
+      const addr = node.id.toLowerCase();
+      const isSeed = addr === data?.seed_address?.toLowerCase();
+      const score = walletsRiskMap[addr] ?? node.risk_score ?? 0;
+      
+      const details = walletsEntityMap[addr] || {
+        entity_type: node.entity_type || "unknown",
+        label: node.label || null
+      };
+
+      const entityType = details.entity_type.toLowerCase();
+      const label = details.label;
+
+      const riskColorObj = getRiskColor(score);
+      const color = riskColorObj.hex;
+
+      // Size ranges from 18px to 38px
+      const size = 18 + (score / 100) * 20;
+
+      // Node shape and outlines by entity type
+      let shape: cytoscape.NodeDataDefinition["shape"] = "ellipse";
+      let borderColor = "#171717"; // neutral-900
+      let borderWidth = 1;
+
+      if (entityType === "sanctioned") {
+        shape = "hexagon";
+        borderColor = "#ef4444";
+        borderWidth = 2.5;
+      } else if (entityType === "mixer") {
+        shape = "diamond";
+        borderColor = "#c084fc"; // light purple
+        borderWidth = 2;
+      } else if (entityType === "exchange") {
+        shape = "rectangle";
+        borderColor = "#60a5fa"; // light blue
+        borderWidth = 2;
+      }
+
+      if (isSeed) {
+        borderWidth = 3;
+        borderColor = "#10b981"; // neon green outline for seed target
+      }
+
+      const truncated = `${node.id.slice(0, 6)}...${node.id.slice(-4)}`;
+      const displayLabel = label ? `${label} (${truncated})` : truncated;
+
+      elements.push({
+        group: "nodes",
+        data: {
+          id: node.id,
+          truncatedAddress: displayLabel,
+          address: node.id,
+          risk_score: score,
+          entity_type: details.entity_type,
+          label: label,
+          color: color,
+          size: size,
+          shape: shape,
+          borderColor: borderColor,
+          borderWidth: borderWidth,
+          isSeed: isSeed
+        }
+      });
+    });
+
+    // Add edges
+    edgesToRender.forEach((edge, index) => {
+      // Parse value to float for width scaling
+      let floatVal = 0;
+      try {
+        if (edge.value) {
+          if (edge.value.toString().length > 15) {
+            floatVal = parseFloat(edge.value) / 1e18;
+          } else {
+            floatVal = parseFloat(edge.value);
+          }
+        }
+      } catch {
+        // fallback
+      }
+
+      // Scaling scale: min width 1.5px, max 8px
+      const width = Math.min(8, 1.5 + Math.log10(Math.max(1, floatVal)) * 1.5);
+
+      elements.push({
+        group: "edges",
+        data: {
+          id: `edge-${index}-${edge.tx_hash}`,
+          source: edge.source,
+          target: edge.target,
+          tx_hash: edge.tx_hash,
+          value: edge.value,
+          token: edge.token || "ETH",
+          timestamp: edge.timestamp,
+          width: width
+        }
+      });
+    });
+
+    return elements;
+  }, [nodesToRender, edgesToRender, walletsRiskMap, walletsEntityMap, data?.seed_address]);
+
+  // Cytoscape layout and instantiation
+  // JUSTIFICATION: We use Cytoscape.js for directed multigraph rendering because:
+  // 1. It natively supports parallel bezier edge curves, preventing overlapping multi-transaction links.
+  // 2. It bypasses hydration mismatch issues in React 19 / Next.js since it interacts inside standard useEffect hooks.
+  // 3. It runs in pure DOM-level contexts at 60fps for graphs of 100-200 nodes.
+  useEffect(() => {
+    if (!containerRef.current || cyElements.length === 0) return;
+
+    if (cyRef.current) {
+      cyRef.current.destroy();
+    }
+
+    const cyStylesheet: any[] = [
+      {
+        selector: "node",
+        style: {
+          "label": "data(truncatedAddress)",
+          "color": "#a3a3a3", // neutral-400 text
+          "font-size": "10px",
+          "font-family": "monospace",
+          "text-valign": "bottom",
+          "text-margin-y": 6,
+          "background-color": "data(color)",
+          "width": "data(size)",
+          "height": "data(size)",
+          "border-width": "data(borderWidth)",
+          "border-color": "data(borderColor)",
+          "shape": "data(shape)",
+          "transition-property": "background-color, width, height, border-width, border-color, opacity",
+          "transition-duration": 0.2
+        }
+      },
+      {
+        selector: "edge",
+        style: {
+          "width": "data(width)",
+          "line-color": "#525252", // neutral-600
+          "target-arrow-color": "#525252",
+          "target-arrow-shape": "triangle",
+          "curve-style": "bezier",
+          "control-point-step-size": 25,
+          "opacity": 0.6,
+          "transition-property": "line-color, target-arrow-color, opacity",
+          "transition-duration": 0.2
+        }
+      },
+      {
+        selector: "edge:hover",
+        style: {
+          "line-color": "#10b981",
+          "target-arrow-color": "#10b981",
+          "opacity": 1.0
+        }
+      },
+      {
+        selector: ".dimmed",
+        style: {
+          "opacity": 0.2,
+          "events": "no"
+        }
+      },
+      {
+        selector: ".highlighted",
+        style: {
+          "opacity": 1.0
+        }
+      }
+    ];
+
+    const cy = cytoscape({
+      container: containerRef.current,
+      elements: cyElements,
+      style: cyStylesheet,
+      layout: {
+        name: "cose",
+        idealEdgeLength: () => 90,
+        nodeOverlap: 25,
+        refresh: 20,
+        fit: true,
+        padding: 40,
+        randomize: false,
+        componentSpacing: 100,
+        nodeRepulsion: () => 500000,
+        edgeElasticity: () => 100,
+        nestingFactor: 5,
+        gravity: 80,
+        numIter: 1000,
+        initialTemp: 200,
+        coolingFactor: 0.95,
+        minTemp: 1.0
+      } as any
+    });
+
+    cyRef.current = cy;
+
+    // Node click handler
+    cy.on("tap", "node", (evt) => {
+      const node = evt.target;
+      setSelectedNode(node.data());
+
+      // Focus highlight neighborhood
+      cy.elements().addClass("dimmed");
+      node.closedNeighborhood().removeClass("dimmed").addClass("highlighted");
+    });
+
+    // Reset focus click handler
+    cy.on("tap", (evt) => {
+      if (evt.target === cy) {
+        setSelectedNode(null);
+        cy.elements().removeClass("dimmed highlighted");
+      }
+    });
+
+    // Edge hover handlers
+    cy.on("mouseover", "edge", (evt) => {
+      const edge = evt.target;
+      setHoveredEdge(edge.data());
+    });
+
+    cy.on("mouseout", "edge", () => {
+      setHoveredEdge(null);
+    });
+
+    return () => {
+      if (cyRef.current) {
+        cyRef.current.destroy();
+        cyRef.current = null;
+      }
+    };
+  }, [cyElements]);
+
+  // Filtered flagged patterns and timeline entries for clicked node
+  const walletFlaggedPatterns = useMemo(() => {
+    if (!selectedNode || !data?.report_json?.flagged_patterns) return [];
+    const addr = selectedNode.address.toLowerCase();
+    return data.report_json.flagged_patterns.filter((p) =>
+      p.involved_addresses.some((val) => val.toLowerCase() === addr)
+    );
+  }, [selectedNode, data?.report_json?.flagged_patterns]);
+
+  const walletTimelineEvents = useMemo(() => {
+    if (!selectedNode || !report?.timeline) return [];
+    const addr = selectedNode.address.toLowerCase();
+    return report.timeline.filter((e) =>
+      e.addresses_involved.some((val) => val.toLowerCase() === addr)
+    );
+  }, [selectedNode, report?.timeline]);
+
+  // Utility format helpers
+  const formatEthValue = (value: string | undefined): string => {
+    if (!value) return "0 ETH";
+    try {
+      const val = parseFloat(value);
+      if (isNaN(val)) return "0 ETH";
+      if (value.toString().length > 15) {
+        return `${(val / 1e18).toLocaleString(undefined, { maximumFractionDigits: 6 })} ETH`;
+      }
+      return `${val.toLocaleString(undefined, { maximumFractionDigits: 6 })} ETH`;
+    } catch {
+      return `${value} ETH`;
+    }
+  };
+
+  const formatTimestamp = (ts: string | null | undefined): string => {
+    if (!ts) return "N/A";
+    try {
+      const date = new Date(ts);
+      if (isNaN(date.getTime())) return ts;
+      return date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" });
+    } catch {
+      return ts;
+    }
+  };
+
+  // Render Loading Terminal
   if (loading) {
     return (
       <div className="min-h-screen bg-neutral-950 text-neutral-100 font-mono flex flex-col justify-between selection:bg-emerald-500 selection:text-neutral-950">
@@ -328,9 +751,11 @@ export default function InvestigationDetail() {
     );
   }
 
-  // 5. Render Main Dashboard Workspace
+  // Render Dashboard Workspace
   const seedRiskColors = getRiskColor(data?.risk_score ?? 0);
   const confidenceColors = getConfidenceColor(report?.confidence_level ?? "low");
+
+  const totalNodesCount = graphData?.nodes?.length ?? 0;
 
   return (
     <div className="min-h-screen bg-neutral-950 text-neutral-100 font-mono flex flex-col justify-between selection:bg-emerald-500 selection:text-neutral-950">
@@ -358,7 +783,7 @@ export default function InvestigationDetail() {
         </button>
       </header>
 
-      {/* Main Grid */}
+      {/* Main Grid Wrapper */}
       <main className="max-w-7xl w-full mx-auto px-6 py-8 space-y-8 flex-1">
         
         {/* Workspace Title & Score Cards */}
@@ -366,7 +791,7 @@ export default function InvestigationDetail() {
           <div className="space-y-1">
             <span className="text-[10px] text-neutral-500 tracking-wider block uppercase">TARGET_SEED_WALLET:</span>
             <div className="flex items-center gap-2">
-              <span className="text-sm font-bold text-neutral-200 break-all select-all">
+              <span className="text-sm font-bold text-neutral-200 break-all select-all font-mono">
                 {data?.seed_address}
               </span>
               <button
@@ -395,14 +820,14 @@ export default function InvestigationDetail() {
           </div>
         </div>
 
-        {/* Dashboard Grid split: Summary vs Timeline */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+        {/* Dashboard Columns split: Written Narrative (Left) vs Interactive Graph Evidence (Right) */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-8 items-start">
           
-          {/* Left panel: Summary & Findings */}
-          <div className="lg:col-span-7 space-y-8">
+          {/* LEFT: Written Report (Executive summary, Findings, Recommendations, Timeline) */}
+          <div className="xl:col-span-6 space-y-8 animate-fade-in">
             
             {/* Executive Summary */}
-            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6">
+            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
               <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-4">
                 I. EXECUTIVE_SUMMARY
               </h2>
@@ -419,7 +844,7 @@ export default function InvestigationDetail() {
             </section>
 
             {/* Key Findings */}
-            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6">
+            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
               <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-4">
                 II. KEY_FINDINGS
               </h2>
@@ -433,8 +858,8 @@ export default function InvestigationDetail() {
               </ul>
             </section>
 
-            {/* Recommended Next Steps */}
-            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6">
+            {/* Recommendations Checklist */}
+            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
               <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-4">
                 III. RECOMMENDATIONS_CHECKLIST
               </h2>
@@ -453,16 +878,13 @@ export default function InvestigationDetail() {
               </div>
             </section>
 
-          </div>
-
-          {/* Right panel: Chronological Timeline */}
-          <div className="lg:col-span-5">
-            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 h-full flex flex-col">
+            {/* Narrative Timeline */}
+            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
               <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-6">
                 IV. NARRATIVE_TIMELINE
               </h2>
               
-              <div className="flex-1 relative pl-5 border-l border-neutral-800 space-y-6 pb-2">
+              <div className="relative pl-5 border-l border-neutral-800 space-y-6 pb-2">
                 {report?.timeline.map((event, idx) => (
                   <div key={idx} className="relative space-y-2">
                     
@@ -489,7 +911,7 @@ export default function InvestigationDetail() {
                                 </span>
                                 <button
                                   onClick={() => handleCopy(addr)}
-                                  className="text-[9px] text-neutral-500 hover:text-neutral-300 bg-neutral-900 px-1.5 py-0.5 rounded"
+                                  className="text-[9px] text-neutral-500 hover:text-neutral-300 bg-neutral-900 px-1.5 py-0.5 rounded border border-neutral-800/40"
                                 >
                                   {copiedAddress === addr ? "COPIED" : "COPY"}
                                 </button>
@@ -499,9 +921,260 @@ export default function InvestigationDetail() {
                         </div>
                       )}
                     </div>
-
                   </div>
                 ))}
+              </div>
+            </section>
+
+          </div>
+
+          {/* RIGHT: Transaction Visualization Panel (Graph + Node info side-panel) */}
+          <div className="xl:col-span-6 sticky top-20 space-y-6">
+            
+            <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 flex flex-col relative overflow-hidden shadow-xl min-h-[620px]">
+              
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-neutral-800 pb-4 mb-4">
+                <div>
+                  <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest block">
+                    VI. TRANSACTION_FLOW_VISUALIZATION
+                  </h2>
+                  <span className="text-[9px] text-neutral-500 font-mono mt-0.5 block">
+                    {"Directed multigraph of transactions (origins -> hops)"}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {/* Simplify Graph Toggle */}
+                  <label className="flex items-center gap-2 text-[10px] text-neutral-400 cursor-pointer select-none bg-neutral-900 border border-neutral-800 px-2 py-1 rounded hover:text-neutral-200 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={simplifyGraph}
+                      onChange={(e) => setSimplifyGraph(e.target.checked)}
+                      className="accent-emerald-500"
+                    />
+                    <span>SIMPLIFY_GRAPH</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Performance Node Count Warning */}
+              {totalNodesCount > 100 && (
+                <div className="mb-3 px-3 py-2 bg-amber-950/20 border border-amber-900/40 text-amber-400 rounded flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[10px]">
+                  <span className="font-mono">
+                    ⚠️ HIGH_NODE_COUNT: Graph contains {totalNodesCount} nodes. Performance might degrade.
+                  </span>
+                  {!simplifyGraph && (
+                    <button
+                      onClick={() => setSimplifyGraph(true)}
+                      className="bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded font-mono transition-colors text-[9px]"
+                    >
+                      ENABLE_SIMPLIFY
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Visualizer Canvas Wrapper */}
+              <div className="relative border border-neutral-850 bg-neutral-950 rounded flex-1 flex flex-col min-h-[460px] overflow-hidden">
+                {graphLoading && (
+                  <div className="absolute inset-0 bg-neutral-950/80 flex flex-col items-center justify-center space-y-3 z-20">
+                    <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
+                    <span className="text-xs text-neutral-400 font-mono animate-pulse">Syncing transaction history...</span>
+                  </div>
+                )}
+
+                {graphError && (
+                  <div className="absolute inset-0 bg-neutral-950 flex flex-col items-center justify-center p-6 text-center z-20 space-y-3">
+                    <span className="text-red-500 font-bold text-xs uppercase tracking-wider">GRAPH_RENDER_FAILURE</span>
+                    <p className="text-[11px] text-neutral-400 max-w-sm">{graphError}</p>
+                  </div>
+                )}
+
+                {/* Empty State */}
+                {!graphLoading && !graphError && cyElements.length === 0 && (
+                  <div className="absolute inset-0 bg-neutral-950 flex flex-col items-center justify-center z-20">
+                    <span className="text-neutral-500 text-xs font-mono">No nodes to render.</span>
+                  </div>
+                )}
+
+                {/* Cytoscape DOM container */}
+                <div ref={containerRef} className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing" />
+
+                {/* Zoom & Pan Overlay Toolbar */}
+                <div className="absolute bottom-4 left-4 z-10 flex flex-col gap-1.5 animate-fade-in">
+                  <button
+                    onClick={() => cyRef.current?.zoom(cyRef.current.zoom() * 1.2)}
+                    title="Zoom In"
+                    className="w-7 h-7 bg-neutral-900 border border-neutral-800 text-neutral-400 hover:text-neutral-100 hover:border-neutral-700 flex items-center justify-center rounded font-bold text-xs transition-colors"
+                  >
+                    +
+                  </button>
+                  <button
+                    onClick={() => cyRef.current?.zoom(cyRef.current.zoom() / 1.2)}
+                    title="Zoom Out"
+                    className="w-7 h-7 bg-neutral-900 border border-neutral-800 text-neutral-400 hover:text-neutral-100 hover:border-neutral-700 flex items-center justify-center rounded font-bold text-xs transition-colors"
+                  >
+                    -
+                  </button>
+                  <button
+                    onClick={() => {
+                      setSelectedNode(null);
+                      if (cyRef.current) {
+                        cyRef.current.reset();
+                        cyRef.current.fit();
+                        cyRef.current.elements().removeClass("dimmed highlighted");
+                      }
+                    }}
+                    title="Reset View"
+                    className="w-7 h-7 bg-neutral-900 border border-neutral-800 text-neutral-400 hover:text-neutral-100 hover:border-neutral-700 flex items-center justify-center rounded font-bold text-[9px] tracking-tighter transition-colors"
+                  >
+                    RST
+                  </button>
+                </div>
+
+                {/* Edge tooltip overlay */}
+                {hoveredEdge && (
+                  <div className="absolute bottom-4 right-4 left-14 z-10 p-3 bg-neutral-900/95 border border-neutral-800 rounded font-mono text-[10px] text-neutral-300 flex flex-col gap-1 animate-fade-in backdrop-blur-md shadow-lg max-w-sm ml-auto">
+                    <div className="flex justify-between items-center text-neutral-400 border-b border-neutral-800 pb-1 mb-1">
+                      <span className="font-bold text-emerald-400 uppercase">TX_EDGE_INFO</span>
+                      <span className="text-[9px]">{hoveredEdge.token} Transfer</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">Value: </span>
+                      <span className="font-bold text-neutral-200">{formatEthValue(hoveredEdge.value)}</span>
+                    </div>
+                    <div>
+                      <span className="text-neutral-500">Time: </span>
+                      <span>{formatTimestamp(hoveredEdge.timestamp)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <span className="text-neutral-500">Hash: </span>
+                      <a
+                        href={`https://etherscan.io/tx/${hoveredEdge.tx_hash}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-emerald-400 hover:text-emerald-300 hover:underline break-all"
+                      >
+                        {hoveredEdge.tx_hash.slice(0, 14)}...{hoveredEdge.tx_hash.slice(-10)} ↗
+                      </a>
+                    </div>
+                  </div>
+                )}
+
+                {/* Selected Node Details side panel overlay inside graph wrapper */}
+                {selectedNode && (
+                  <div className="absolute top-0 right-0 h-full w-[310px] bg-neutral-950/95 border-l border-neutral-850 p-5 overflow-y-auto z-10 flex flex-col justify-between font-mono shadow-2xl transition-all animate-slide-in">
+                    <div className="space-y-5">
+                      <div className="flex justify-between items-center border-b border-neutral-900 pb-2">
+                        <span className="text-xs font-bold text-emerald-400 uppercase tracking-widest">
+                          WALLET_METRICS
+                        </span>
+                        <button
+                          onClick={() => {
+                            setSelectedNode(null);
+                            if (cyRef.current) {
+                              cyRef.current.elements().removeClass("dimmed highlighted");
+                            }
+                          }}
+                          className="text-neutral-500 hover:text-neutral-300 text-[10px] font-bold px-1.5 py-0.5 bg-neutral-900 border border-neutral-800 rounded uppercase"
+                        >
+                          CLOSE
+                        </button>
+                      </div>
+
+                      {/* Full Address */}
+                      <div className="space-y-1">
+                        <span className="text-[8px] text-neutral-500 uppercase tracking-wider block">FULL_ADDRESS:</span>
+                        <div className="flex items-center justify-between gap-1 bg-neutral-900/60 p-2 border border-neutral-850 rounded">
+                          <span className="text-[10px] text-neutral-300 break-all leading-normal select-all font-mono">
+                            {selectedNode.address}
+                          </span>
+                          <button
+                            onClick={() => handleCopy(selectedNode.address)}
+                            className="text-[9px] text-neutral-400 hover:text-neutral-200 bg-neutral-950 px-1.5 py-0.5 rounded border border-neutral-800 font-bold tracking-tight"
+                          >
+                            {copiedAddress === selectedNode.address ? "COPIED" : "COPY"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Risk and Labels */}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="p-2 border border-neutral-850 bg-neutral-900/10 rounded text-center">
+                          <span className="text-[8px] text-neutral-500 block uppercase mb-0.5">RISK_SCORE</span>
+                          <span className={`text-sm font-bold ${getRiskColor(selectedNode.risk_score).text}`}>
+                            {selectedNode.risk_score}/100
+                          </span>
+                        </div>
+                        <div className="p-2 border border-neutral-850 bg-neutral-900/10 rounded text-center overflow-hidden">
+                          <span className="text-[8px] text-neutral-500 block uppercase mb-0.5">LABEL_TAG</span>
+                          <span className="text-[9px] text-neutral-300 font-bold block truncate uppercase">
+                            {selectedNode.label || selectedNode.entity_type || "UNKNOWN"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Risk Score Breakdown */}
+                      <div className="space-y-2">
+                        <span className="text-[8px] text-neutral-500 uppercase tracking-wider block">ANOMALY_RISK_BREAKDOWN:</span>
+                        {walletFlaggedPatterns.length === 0 ? (
+                          <div className="p-3 border border-neutral-900 bg-neutral-900/20 text-neutral-500 text-[10px] italic leading-relaxed rounded">
+                            No active patterns flagged on this address. Adjacency Risk: {selectedNode.risk_score > 0 ? `${selectedNode.risk_score}% score via path proximity to mixers or sanctioned nodes.` : "0% clean."}
+                          </div>
+                        ) : (
+                          <div className="space-y-2 max-h-[160px] overflow-y-auto pr-1">
+                            {walletFlaggedPatterns.map((pat) => (
+                              <div key={pat.id} className="p-2.5 border border-neutral-850 bg-neutral-900/30 rounded space-y-1">
+                                <div className="flex justify-between items-center text-[9px] font-bold">
+                                  <span className="text-neutral-300 uppercase truncate max-w-[130px]">{pat.pattern_type.replace(/_/g, " ")}</span>
+                                  <span className={`px-1 py-0.5 border rounded-sm text-[8px] font-bold uppercase ${
+                                    pat.severity >= 70 ? "text-red-400 bg-red-950/20 border-red-900/40" : 
+                                    pat.severity >= 30 ? "text-amber-400 bg-amber-950/20 border-amber-900/40" : 
+                                    "text-emerald-400 bg-emerald-950/20 border-emerald-900/40"
+                                  }`}>
+                                    SEV: {pat.severity}
+                                  </span>
+                                </div>
+                                <p className="text-[9px] text-neutral-400 leading-normal font-sans">
+                                  {pat.description}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Timeline entries involving this address */}
+                      {walletTimelineEvents.length > 0 && (
+                        <div className="space-y-2 pt-2 border-t border-neutral-900">
+                          <span className="text-[8px] text-neutral-500 uppercase tracking-wider block">TIMELINE_NARRATIVE:</span>
+                          <div className="space-y-2 max-h-[120px] overflow-y-auto pr-1">
+                            {walletTimelineEvents.map((evt, idx) => (
+                              <div key={idx} className="p-2 border border-neutral-900 bg-neutral-950 rounded">
+                                <span className="text-[8px] text-neutral-500 font-mono block mb-0.5">{evt.timestamp}</span>
+                                <p className="text-[9px] text-neutral-400 font-sans leading-normal">
+                                  {evt.event}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-4 border-t border-neutral-900 mt-4">
+                      <button
+                        onClick={() => {
+                          handleSendChat(`Why is wallet ${selectedNode.address} flagged?`);
+                          chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+                        }}
+                        className="w-full bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-bold text-[9px] py-2 rounded transition-all tracking-widest uppercase"
+                      >
+                        Ask Chat Agent about this wallet
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
             </section>
@@ -510,7 +1183,7 @@ export default function InvestigationDetail() {
         </div>
 
         {/* Chat follow-up Console Container */}
-        <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6">
+        <section className="border border-neutral-800 bg-neutral-900/30 rounded p-6 shadow-sm">
           <h2 className="text-xs font-bold text-neutral-400 uppercase tracking-widest border-b border-neutral-800/80 pb-2 mb-4">
             V. CONVERSATIONAL_FOLLOW_UP
           </h2>

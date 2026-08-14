@@ -402,12 +402,28 @@ def get_investigation(id: str, db: Session = Depends(get_db)):
             detail=f"Investigation with ID {id} not found."
         )
 
+    # Dynamically inject flagged patterns from the database
+    patterns = db.query(FlaggedPattern).filter(FlaggedPattern.investigation_id == investigation.id).all()
+    patterns_serialized = [
+        {
+            "id": p.id,
+            "pattern_type": p.pattern_type.value if hasattr(p.pattern_type, "value") else str(p.pattern_type),
+            "involved_addresses": p.involved_addresses,
+            "severity": p.severity,
+            "description": p.description
+        }
+        for p in patterns
+    ]
+
+    report_json_data = dict(investigation.report_json) if investigation.report_json else {}
+    report_json_data["flagged_patterns"] = patterns_serialized
+
     return InvestigationResponseSchema(
         id=str(investigation.id),
         seed_address=investigation.seed_address,
         status=investigation.status.value if hasattr(investigation.status, "value") else str(investigation.status),
         risk_score=investigation.risk_score,
-        report_json=investigation.report_json,
+        report_json=report_json_data,
         created_at=investigation.created_at.isoformat() if investigation.created_at else ""
     )
 
