@@ -1,0 +1,25 @@
+services:
+  # FastAPI Web Service
+  - type: web
+    name: onchain-forensics-backend
+    env: docker
+    dockerfilePath: Dockerfile
+    dockerContext: backend
+    plan: free
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: onchain-forensics-db
+          property: connectionString
+      - key: ANTHROPIC_API_KEY
+        sync: false # Set manually in Render dashboard
+      - key: ETHERSCAN_API_KEY
+        sync: false # Set manually in Render dashboard
+      - key: ENVIRONMENT
+        value: production
+
+databases:
+  # Managed PostgreSQL Database
+  - name: onchain-forensics-db
+    plan: free
+    postgresMajorVersion: 16

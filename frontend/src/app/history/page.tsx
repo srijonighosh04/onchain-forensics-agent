@@ -25,6 +25,39 @@ export default function InvestigationHistory() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
+  const [backendStatus, setBackendStatus] = useState<"checking" | "online" | "waking" | "offline">("checking");
+
+  useEffect(() => {
+    let isMounted = true;
+    const checkHealth = async () => {
+      const controller = new AbortController();
+      const id = setTimeout(() => controller.abort(), 6000);
+      try {
+        const res = await fetch(`${API_BASE_URL}/health`, { signal: controller.signal });
+        clearTimeout(id);
+        if (res.ok) {
+          if (isMounted) setBackendStatus("online");
+        } else {
+          if (isMounted) setBackendStatus("offline");
+        }
+      } catch (err: any) {
+        clearTimeout(id);
+        if (isMounted) {
+          if (err.name === "AbortError") {
+            setBackendStatus("waking");
+          } else {
+            setBackendStatus("offline");
+          }
+        }
+      }
+    };
+    checkHealth();
+    const interval = setInterval(checkHealth, 15000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -109,12 +142,41 @@ export default function InvestigationHistory() {
             </span>
           </div>
         </div>
-        <button
-          onClick={() => router.push("/")}
-          className="text-xs text-emerald-400 hover:text-emerald-300 border border-emerald-900/40 bg-emerald-950/5 px-3 py-1.5 rounded transition-all"
-        >
-          NEW_INVESTIGATION
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => router.push("/")}
+            className="text-xs text-emerald-400 hover:text-emerald-300 border border-emerald-900/40 bg-emerald-950/5 px-3 py-1.5 rounded transition-all mr-2"
+          >
+            NEW_INVESTIGATION
+          </button>
+          
+          <div className="flex items-center gap-2 text-xs font-mono select-none hidden sm:flex">
+            {backendStatus === "checking" && (
+              <span className="text-neutral-500 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-600 animate-pulse" />
+                API: CHECKING
+              </span>
+            )}
+            {backendStatus === "online" && (
+              <span className="text-emerald-400 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                API: ONLINE
+              </span>
+            )}
+            {backendStatus === "waking" && (
+              <span className="text-amber-400 flex items-center gap-1.5 animate-pulse">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                API: WAKING_UP (~50s)
+              </span>
+            )}
+            {backendStatus === "offline" && (
+              <span className="text-red-400 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+                API: OFFLINE
+              </span>
+            )}
+          </div>
+        </div>
       </header>
 
       {/* Main Container */}

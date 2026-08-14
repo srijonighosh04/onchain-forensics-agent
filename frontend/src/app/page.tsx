@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -34,6 +34,42 @@ export default function Home() {
   const [address, setAddress] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [backendStatus, setBackendStatus] = useState<"checking" | "online" | "waking" | "offline">("checking");
+
+  useEffect(() => {
+    let isMounted = true;
+    const checkHealth = async () => {
+      const controller = new AbortController();
+      const id = setTimeout(() => controller.abort(), 6000); // 6s timeout to capture Render sleep state
+      
+      try {
+        const res = await fetch(`${API_BASE_URL}/health`, { signal: controller.signal });
+        clearTimeout(id);
+        if (res.ok) {
+          if (isMounted) setBackendStatus("online");
+        } else {
+          if (isMounted) setBackendStatus("offline");
+        }
+      } catch (err: any) {
+        clearTimeout(id);
+        if (isMounted) {
+          if (err.name === "AbortError") {
+            setBackendStatus("waking");
+          } else {
+            setBackendStatus("offline");
+          }
+        }
+      }
+    };
+    checkHealth();
+    
+    // Periodically poll health every 15s to auto-clear waking/offline status once resolved
+    const interval = setInterval(checkHealth, 15000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   const validateAddress = (addr: string): boolean => {
     return /^0x[a-fA-F0-9]{40}$/.test(addr);
@@ -127,8 +163,31 @@ export default function Home() {
             >
               VIEW_HISTORY
             </button>
-            <div className="text-xs text-neutral-500 tracking-wider hidden sm:block">
-              STATUS: SECURE_ENVIRONMENT
+            <div className="flex items-center gap-2 text-xs font-mono select-none hidden sm:flex">
+              {backendStatus === "checking" && (
+                <span className="text-neutral-500 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-neutral-600 animate-pulse" />
+                  API: CHECKING
+                </span>
+              )}
+              {backendStatus === "online" && (
+                <span className="text-emerald-400 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  API: ONLINE
+                </span>
+              )}
+              {backendStatus === "waking" && (
+                <span className="text-amber-400 flex items-center gap-1.5 animate-pulse">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  API: WAKING_UP (~50s)
+                </span>
+              )}
+              {backendStatus === "offline" && (
+                <span className="text-red-400 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+                  API: OFFLINE
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -154,6 +213,26 @@ export default function Home() {
         <div className="bg-neutral-900/60 border border-neutral-800/80 rounded p-6 backdrop-blur-xl shadow-2xl relative">
           <div className="absolute top-0 inset-x-0 h-[1px] bg-gradient-to-r from-transparent via-neutral-700 to-transparent" />
           
+          {backendStatus === "waking" && (
+            <div className="mb-6 bg-amber-950/20 border border-amber-900/40 text-amber-400 text-xs p-4 rounded flex items-start gap-2.5 leading-relaxed font-sans animate-pulse">
+              <span className="text-base">⚠️</span>
+              <div>
+                <span className="font-bold font-mono uppercase block mb-0.5">Forensic API Server Spinning Up:</span>
+                The backend service is sleeping on the free hosting tier and is currently booting. This initial start can take up to 50 seconds. You may proceed; requests will complete once active.
+              </div>
+            </div>
+          )}
+
+          {backendStatus === "offline" && (
+            <div className="mb-6 bg-red-500/10 border border-red-500/20 text-red-400 text-xs p-4 rounded flex items-start gap-2.5 leading-relaxed font-sans">
+              <span className="text-base">❌</span>
+              <div>
+                <span className="font-bold font-mono uppercase block mb-0.5">Forensic API Server Offline:</span>
+                Unable to establish a connection with the compliance API. Please check your network or ensure the backend service is running at <code className="font-mono text-neutral-200 bg-neutral-900 px-1 py-0.5 rounded text-[10px] break-all">{API_BASE_URL}</code>.
+              </div>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-6">
             <div className="space-y-2">
               <label htmlFor="address-input" className="block text-xs text-neutral-400 uppercase tracking-widest">

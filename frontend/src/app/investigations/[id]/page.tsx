@@ -87,6 +87,39 @@ export default function InvestigationDetail() {
   const [report, setReport] = useState<ComplianceReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [backendStatus, setBackendStatus] = useState<"checking" | "online" | "waking" | "offline">("checking");
+
+  useEffect(() => {
+    let isMounted = true;
+    const checkHealth = async () => {
+      const controller = new AbortController();
+      const id = setTimeout(() => controller.abort(), 6000);
+      try {
+        const res = await fetch(`${API_BASE_URL}/health`, { signal: controller.signal });
+        clearTimeout(id);
+        if (res.ok) {
+          if (isMounted) setBackendStatus("online");
+        } else {
+          if (isMounted) setBackendStatus("offline");
+        }
+      } catch (err: any) {
+        clearTimeout(id);
+        if (isMounted) {
+          if (err.name === "AbortError") {
+            setBackendStatus("waking");
+          } else {
+            setBackendStatus("offline");
+          }
+        }
+      }
+    };
+    checkHealth();
+    const interval = setInterval(checkHealth, 15000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   // Terminal logging states
   const [terminalLogs, setTerminalLogs] = useState<string[]>([]);
@@ -910,6 +943,32 @@ export default function InvestigationDetail() {
           </div>
         </div>
         <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 text-xs font-mono select-none hidden md:flex mr-2">
+            {backendStatus === "checking" && (
+              <span className="text-neutral-500 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-600 animate-pulse" />
+                API: CHECKING
+              </span>
+            )}
+            {backendStatus === "online" && (
+              <span className="text-emerald-400 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                API: ONLINE
+              </span>
+            )}
+            {backendStatus === "waking" && (
+              <span className="text-amber-400 flex items-center gap-1.5 animate-pulse">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                API: WAKING_UP (~50s)
+              </span>
+            )}
+            {backendStatus === "offline" && (
+              <span className="text-red-400 flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+                API: OFFLINE
+              </span>
+            )}
+          </div>
           <button
             onClick={() => router.push("/history")}
             className="text-xs text-neutral-400 hover:text-neutral-200 border border-neutral-800 bg-neutral-900 px-3 py-1.5 rounded transition-all"
